@@ -388,6 +388,21 @@ def _build_local_post_agent(
     )
 
 
+def _has_client_hooks(hooks: CompiledHooks) -> bool:
+    return any(b.id.startswith("client:") for b in hooks.bindings) or any(
+        k.startswith("client:")
+        for mapping in (
+            hooks.handlers.pre_tool_call,
+            hooks.handlers.post_tool_call,
+            hooks.handlers.pre_agent_turn,
+            hooks.handlers.pre_llm_call,
+            hooks.handlers.post_llm_call,
+            hooks.handlers.post_agent_turn,
+        )
+        for k in mapping
+    )
+
+
 def merge_client_hooks(
     hooks: CompiledHooks, client_hooks: ClientHooks | None
 ) -> CompiledHooks:
@@ -396,9 +411,11 @@ def merge_client_hooks(
     Client hooks run after user/plugin hooks and before ``builtin:*`` hooks
     (such as ``builtin:agents_md`` and ``builtin:session_start_context``),
     matching initial session-context compilation. Any prior ``client:*``
-    bindings and handlers in ``hooks`` are replaced in place.
+    bindings and handlers in ``hooks`` are replaced in place (or removed when
+    ``client_hooks`` is ``None`` or has empty ``specs``).
     """
-    if client_hooks is None or not client_hooks.specs:
+    specs = client_hooks.specs if client_hooks is not None else ()
+    if not specs and not _has_client_hooks(hooks):
         return hooks
 
     remaining = [b for b in hooks.bindings if not b.id.startswith("client:")]
@@ -437,40 +454,41 @@ def merge_client_hooks(
         if not k.startswith("client:")
     }
 
-    for index, spec in enumerate(client_hooks.specs):
-        new_bindings.append(
-            hp.RustHarnessHookBinding(
-                id=spec.binding_id,
-                point=spec.point,
-                order=base_order + index,
-                selector=hm.compile_selector(spec.point, spec.match),
+    if client_hooks is not None:
+        for index, spec in enumerate(client_hooks.specs):
+            new_bindings.append(
+                hp.RustHarnessHookBinding(
+                    id=spec.binding_id,
+                    point=spec.point,
+                    order=base_order + index,
+                    selector=hm.compile_selector(spec.point, spec.match),
+                )
             )
-        )
-        match spec.point:
-            case "pre_tool_call":
-                pre_tool[spec.binding_id] = _build_local_pre_tool(
-                    spec, client_hooks.runner, client_hooks.on_outcome
-                )
-            case "post_tool_call":
-                post_tool[spec.binding_id] = _build_local_post_tool(
-                    spec, client_hooks.runner, client_hooks.on_outcome
-                )
-            case "pre_agent_turn":
-                pre_agent[spec.binding_id] = _build_local_pre_agent(
-                    spec, client_hooks.runner, client_hooks.on_outcome
-                )
-            case "pre_llm_call":
-                pre_llm[spec.binding_id] = _build_local_pre_llm(
-                    spec, client_hooks.runner, client_hooks.on_outcome
-                )
-            case "post_llm_call":
-                post_llm[spec.binding_id] = _build_local_post_llm(
-                    spec, client_hooks.runner, client_hooks.on_outcome
-                )
-            case "post_agent_turn":
-                post_agent[spec.binding_id] = _build_local_post_agent(
-                    spec, client_hooks.runner, client_hooks.on_outcome
-                )
+            match spec.point:
+                case "pre_tool_call":
+                    pre_tool[spec.binding_id] = _build_local_pre_tool(
+                        spec, client_hooks.runner, client_hooks.on_outcome
+                    )
+                case "post_tool_call":
+                    post_tool[spec.binding_id] = _build_local_post_tool(
+                        spec, client_hooks.runner, client_hooks.on_outcome
+                    )
+                case "pre_agent_turn":
+                    pre_agent[spec.binding_id] = _build_local_pre_agent(
+                        spec, client_hooks.runner, client_hooks.on_outcome
+                    )
+                case "pre_llm_call":
+                    pre_llm[spec.binding_id] = _build_local_pre_llm(
+                        spec, client_hooks.runner, client_hooks.on_outcome
+                    )
+                case "post_llm_call":
+                    post_llm[spec.binding_id] = _build_local_post_llm(
+                        spec, client_hooks.runner, client_hooks.on_outcome
+                    )
+                case "post_agent_turn":
+                    post_agent[spec.binding_id] = _build_local_post_agent(
+                        spec, client_hooks.runner, client_hooks.on_outcome
+                    )
 
     builtin_base = base_order + len(new_bindings)
     reordered_builtin = [

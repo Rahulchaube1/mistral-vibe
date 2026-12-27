@@ -5735,3 +5735,62 @@ async def test_load_and_verify_running_child_state_releases_lock_on_cancel(
         assert real_acquire(probe) is True
     finally:
         probe.release()
+
+
+def test_merge_client_hooks_clears_stale_entries_on_none_or_empty_specs() -> None:
+    from mistralai_vibe_local_harness.protocol import RustHarnessHookBinding
+    from mistralai_vibe_local_harness.vibe._hook_matcher import compile_selector
+    from mistralai_vibe_local_harness.vibe._local_actions import HookHandlers
+    from vibe.app_server._client_hooks import ClientHooks
+
+    runner = _FakeHookRunner(lambda _: ClientHookInvokeResponse())
+    user_binding = RustHarnessHookBinding(
+        id="user:keep",
+        point="pre_tool_call",
+        order=0,
+        selector=compile_selector("pre_tool_call", None),
+    )
+    builtin_binding = RustHarnessHookBinding(
+        id="builtin:agents_md",
+        point="pre_agent_turn",
+        order=1,
+        selector=compile_selector("pre_agent_turn", None),
+    )
+    user_handler = object()
+    builtin_handler = object()
+    base = CompiledHooks(
+        bindings=(user_binding, builtin_binding),
+        handlers=HookHandlers(
+            pre_tool_call={"user:keep": cast(Any, user_handler)},
+            pre_agent_turn={"builtin:agents_md": cast(Any, builtin_handler)},
+        ),
+    )
+
+    # No prior client:* entries -> fast-path preserves original CompiledHooks.
+    assert merge_client_hooks(base, None) is base
+    assert merge_client_hooks(base, ClientHooks(specs=(), runner=runner)) is base
+
+    compiled = compile_client_hooks(
+        [
+            ClientHookDefinitionParams(id="c-pre-tool", type="pre_tool"),
+            ClientHookDefinitionParams(id="c-post-tool", type="post_tool"),
+            ClientHookDefinitionParams(id="c-pre-agent", type="pre_agent"),
+            ClientHookDefinitionParams(id="c-pre-llm", type="pre_llm"),
+            ClientHookDefinitionParams(id="c-post-llm", type="post_llm"),
+            ClientHookDefinitionParams(id="c-post-agent", type="post_agent"),
+        ],
+        runner,
+    )
+    installed = merge_client_hooks(base, compiled)
+    assert any(b.id.startswith("client:") for b in installed.bindings)
+
+    for replacement in (None, ClientHooks(specs=(), runner=runner)):
+        cleared = merge_client_hooks(installed, replacement)
+        assert [b.id for b in cleared.bindings] == ["user:keep", "builtin:agents_md"]
+        assert [b.order for b in cleared.bindings] == [0, 1]
+        assert cleared.handlers.pre_tool_call == {"user:keep": user_handler}
+        assert cleared.handlers.post_tool_call == {}
+        assert cleared.handlers.pre_agent_turn == {"builtin:agents_md": builtin_handler}
+        assert cleared.handlers.pre_llm_call == {}
+        assert cleared.handlers.post_llm_call == {}
+        assert cleared.handlers.post_agent_turn == {}
