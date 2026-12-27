@@ -404,6 +404,18 @@ def _require_session_id(session_id: str) -> None:
         raise InvalidRequestError("A session ID is required to open a session")
 
 
+def _require_matching_cwd(session: AcpSession, cwd: str) -> None:
+    try:
+        requested_cwd = Path(cwd).resolve()
+    except (OSError, ValueError) as exc:
+        raise InvalidRequestError(f"Invalid working directory: {cwd!r}") from exc
+    if requested_cwd != session.cwd:
+        raise InvalidRequestError(
+            f"Session {session.id} is already open in {session.cwd} "
+            f"(requested {requested_cwd})"
+        )
+
+
 @contextmanager
 def _handler_errors(acp_method: str) -> Iterator[None]:
     try:
@@ -956,6 +968,30 @@ class VibeAcpAgent(UnsupportedAgentMethods):
             self._load_session(cwd, session_id, mcp_servers, additional_directories)
         )
 
+    async def _open_or_reuse_session(
+        self,
+        *,
+        cwd: str,
+        session_id: str,
+        mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
+        | None,
+        additional_directories: list[str] | None,
+    ) -> AcpSession:
+        _require_session_id(session_id)
+        await self._wait_until_opened(session_id)
+        # An editor reloads a thread it already has open: reuse that session,
+        # and any turn it runs, instead of opening it a second time.
+        if (session := self.sessions.get(session_id)) is not None:
+            _require_matching_cwd(session, cwd)
+            return session
+        return await self._create_session(
+            Path(cwd),
+            ResumeSessionIntent(session_id),
+            acp_session_id=session_id,
+            workspace_roots=additional_directories,
+            mcp_servers=mcp_servers,
+        )
+
     async def _load_session(
         self,
         cwd: str,
@@ -964,19 +1000,12 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         | None,
         additional_directories: list[str] | None,
     ) -> LoadSessionResponse:
-        _require_session_id(session_id)
-        await self._wait_until_opened(session_id)
-        # An editor reloads a thread it already has open: reuse that session,
-        # and any turn it runs, instead of opening it a second time.
-        session = self.sessions.get(session_id)
-        if session is None:
-            session = await self._create_session(
-                Path(cwd),
-                ResumeSessionIntent(session_id),
-                acp_session_id=session_id,
-                workspace_roots=additional_directories,
-                mcp_servers=mcp_servers,
-            )
+        session = await self._open_or_reuse_session(
+            cwd=cwd,
+            session_id=session_id,
+            mcp_servers=mcp_servers,
+            additional_directories=additional_directories,
+        )
         await self._load_complete_history(session)
         for update in replay_session_updates(session.app_server.state):
             await self.client.session_update(session_id=session.id, update=update)
@@ -985,7 +1014,7 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         return LoadSessionResponse(
             modes=modes,
             config_options=self._config_options(session),
-            field_meta=await self._trust_meta(session, cwd),
+            field_meta=await self._trust_meta(session, str(session.cwd)),
         )
 
     async def _wait_until_opened(self, session_id: str) -> None:
@@ -1919,24 +1948,18 @@ class VibeAcpAgent(UnsupportedAgentMethods):
         mcp_servers: list[HttpMcpServer | SseMcpServer | McpServerStdio | AcpMcpServer]
         | None,
     ) -> ResumeSessionResponse:
-        _require_session_id(session_id)
-        await self._wait_until_opened(session_id)
-        if session_id not in self.sessions:
-            session = await self._create_session(
-                Path(cwd),
-                ResumeSessionIntent(session_id),
-                acp_session_id=session_id,
-                workspace_roots=additional_directories,
-                mcp_servers=mcp_servers,
-            )
-        else:
-            session = self._get_session(session_id)
+        session = await self._open_or_reuse_session(
+            cwd=cwd,
+            session_id=session_id,
+            mcp_servers=mcp_servers,
+            additional_directories=additional_directories,
+        )
         self._send_usage_update(session)
         modes, _ = self._mode_state(session)
         return ResumeSessionResponse(
             modes=modes,
             config_options=self._config_options(session),
-            field_meta=await self._trust_meta(session, cwd),
+            field_meta=await self._trust_meta(session, str(session.cwd)),
         )
 
     @override

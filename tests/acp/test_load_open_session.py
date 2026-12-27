@@ -16,6 +16,7 @@ import respx
 from tests.constants import CHAT_COMPLETIONS_PATH, MISTRAL_BASE_URL
 from tests.stubs.mistral_responses import mistral_sse_payload
 from vibe.acp.agent import VibeAcpAgent
+from vibe.acp.exceptions import INVALID_PARAMS
 from vibe.app_server.local import LocalHarnessHost
 
 _local_actions = pytest.importorskip("mistralai_vibe_local_harness.vibe._local_actions")
@@ -59,6 +60,12 @@ class _Editor:
     async def load_session(self, session_id: str, cwd: Path) -> Any:
         return await self.call(
             "session/load", {"sessionId": session_id, "cwd": str(cwd), "mcpServers": []}
+        )
+
+    async def resume_session(self, session_id: str, cwd: Path) -> Any:
+        return await self.call(
+            "session/resume",
+            {"sessionId": session_id, "cwd": str(cwd), "mcpServers": []},
         )
 
     async def prompt(self, session_id: str) -> asyncio.Future[Any]:
@@ -206,4 +213,62 @@ async def test_loading_a_session_another_window_holds_says_so_without_reporting(
     assert response["error"]["message"] == (
         "This session is open in another Vibe window. Close it there, then try again."
     )
+    assert sentry_events == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["session/load", "session/resume"])
+async def test_reopening_an_open_session_with_a_different_cwd_is_rejected(
+    method: str,
+    connect: Any,
+    tmp_path: Path,
+    respx_mock: respx.MockRouter,
+    sentry_events: list[dict[str, Any]],
+) -> None:
+    _answer_hi(respx_mock)
+    workspace_a = tmp_path / "workspace-a"
+    workspace_b = tmp_path / "workspace-b"
+    workspace_a.mkdir()
+    workspace_b.mkdir()
+    editor = await connect()
+    session_id = await editor.new_session(workspace_a)
+    await asyncio.wait_for(await editor.prompt(session_id), timeout=10)
+    editor.updates.clear()
+
+    if method == "session/load":
+        response = await editor.load_session(session_id, workspace_b)
+    else:
+        response = await editor.resume_session(session_id, workspace_b)
+
+    assert "result" not in response
+    assert response["error"]["code"] == INVALID_PARAMS
+    assert str(workspace_a.resolve()) in response["error"]["message"]
+    assert str(workspace_b.resolve()) in response["error"]["message"]
+    assert editor.replayed_messages() == []
+    assert sentry_events == []
+
+    # The original open session in workspace_a remains usable.
+    ok_response = await editor.load_session(session_id, workspace_a)
+    assert ok_response.get("error") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["session/load", "session/resume"])
+async def test_reopening_an_open_session_via_symlink_to_same_cwd_succeeds(
+    method: str, connect: Any, tmp_path: Path, sentry_events: list[dict[str, Any]]
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    alias = tmp_path / "workspace-link"
+    alias.symlink_to(workspace, target_is_directory=True)
+    editor = await connect()
+    session_id = await editor.new_session(workspace)
+
+    if method == "session/load":
+        response = await editor.load_session(session_id, alias)
+    else:
+        response = await editor.resume_session(session_id, alias)
+
+    assert response.get("error") is None
+    assert "modes" in response["result"]
     assert sentry_events == []
